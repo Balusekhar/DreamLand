@@ -19,7 +19,7 @@ import {
   AudioModule,
 } from "expo-audio";
 import type { Story } from "./HomeScreen";
-import { synthesizeStory, cleanupTTSFiles } from "../utils/tts";
+import { synthesizeStoryStreaming } from "../utils/tts";
 
 const LANGUAGES = [
   { code: "en", label: "English" },
@@ -54,12 +54,15 @@ export default function PlayerScreen({ navigation, route }: Props) {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isRepeat, setIsRepeat] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [overallPosSec, setOverallPosSec] = useState(0);
   const [totalDurSec, setTotalDurSec] = useState(0);
 
   const audioFilesRef = useRef<string[]>([]);
   const chunkDurationsRef = useRef<number[]>([]);
   const currentChunkRef = useRef(0);
+  const totalChunksRef = useRef(0);
+  const waitingForChunkRef = useRef<number | null>(null);
   const isRepeatRef = useRef(false);
   const mountedRef = useRef(true);
   const synthesisIdRef = useRef(0);
@@ -96,7 +99,7 @@ export default function PlayerScreen({ navigation, route }: Props) {
         (a, b) => a + (b || 0),
         0
       );
-      const totalChunks = audioFilesRef.current.length;
+      const totalChunks = totalChunksRef.current || audioFilesRef.current.length;
       const knownCount = chunkDurationsRef.current.filter(
         (d) => d > 0
       ).length;
@@ -131,6 +134,9 @@ export default function PlayerScreen({ navigation, route }: Props) {
           currentChunkRef.current = nextIdx;
           shouldAutoPlayRef.current = true;
           player.replace({ uri: audioFilesRef.current[nextIdx] });
+        } else if (nextIdx < totalChunksRef.current) {
+          waitingForChunkRef.current = nextIdx;
+          setIsBuffering(true);
         } else if (isRepeatRef.current) {
           currentChunkRef.current = 0;
           shouldAutoPlayRef.current = true;
@@ -150,18 +156,18 @@ export default function PlayerScreen({ navigation, route }: Props) {
   async function synthesize(langCode: string) {
     const thisId = ++synthesisIdRef.current;
     setIsLoading(true);
+    setIsBuffering(false);
     setError(null);
     setOverallPosSec(0);
     setTotalDurSec(0);
+    waitingForChunkRef.current = null;
     try {
       player.pause();
     } catch {}
 
-    if (audioFilesRef.current.length > 0) {
-      await cleanupTTSFiles(audioFilesRef.current);
-      audioFilesRef.current = [];
-      chunkDurationsRef.current = [];
-    }
+    audioFilesRef.current = [];
+    chunkDurationsRef.current = [];
+    totalChunksRef.current = 0;
 
     if (!story.body) {
       setError("This story has no content to narrate.");
@@ -170,23 +176,46 @@ export default function PlayerScreen({ navigation, route }: Props) {
     }
 
     try {
-      const uris = await synthesizeStory(story.body, langCode, story.id);
+      await synthesizeStoryStreaming(
+        story.body,
+        langCode,
+        story.id,
+        (chunkIndex, uri, totalChunks) => {
+          if (synthesisIdRef.current !== thisId || !mountedRef.current) return;
 
-      if (synthesisIdRef.current !== thisId || !mountedRef.current) {
-        await cleanupTTSFiles(uris);
-        return;
-      }
+          totalChunksRef.current = totalChunks;
+          audioFilesRef.current.push(uri);
 
-      audioFilesRef.current = uris;
-      chunkDurationsRef.current = new Array(uris.length).fill(0);
-      currentChunkRef.current = 0;
-      shouldAutoPlayRef.current = true;
-      player.replace({ uri: uris[0] });
-      setIsLoading(false);
+          if (chunkIndex === 0) {
+            chunkDurationsRef.current = new Array(totalChunks).fill(0);
+            currentChunkRef.current = 0;
+            shouldAutoPlayRef.current = true;
+            player.replace({ uri });
+            setIsLoading(false);
+          }
+
+          if (waitingForChunkRef.current === chunkIndex) {
+            waitingForChunkRef.current = null;
+            setIsBuffering(false);
+            currentChunkRef.current = chunkIndex;
+            shouldAutoPlayRef.current = true;
+            didFinishRef.current = false;
+            player.replace({ uri });
+          }
+        },
+        () => synthesisIdRef.current === thisId && mountedRef.current,
+      );
     } catch (e: any) {
       if (synthesisIdRef.current === thisId && mountedRef.current) {
-        setError(e.message ?? "Failed to prepare story audio.");
-        setIsLoading(false);
+        totalChunksRef.current = audioFilesRef.current.length;
+        if (waitingForChunkRef.current !== null) {
+          waitingForChunkRef.current = null;
+          setIsBuffering(false);
+        }
+        if (audioFilesRef.current.length === 0) {
+          setError(e.message ?? "Failed to prepare story audio.");
+          setIsLoading(false);
+        }
       }
     }
   }
@@ -199,12 +228,11 @@ export default function PlayerScreen({ navigation, route }: Props) {
       try {
         player.pause();
       } catch {}
-      cleanupTTSFiles(audioFilesRef.current);
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   function togglePlay() {
-    if (isLoading) return;
+    if (isLoading || isBuffering) return;
     if (status.playing) {
       player.pause();
     } else {
@@ -396,6 +424,15 @@ export default function PlayerScreen({ navigation, route }: Props) {
             >
               <Text className="text-white text-sm font-semibold">Retry</Text>
             </TouchableOpacity>
+          </View>
+        )}
+
+        {isBuffering && (
+          <View className="items-center justify-center py-3">
+            <ActivityIndicator size="small" color="#3B63FB" />
+            <Text className="text-dream-muted text-xs mt-2">
+              Buffering...
+            </Text>
           </View>
         )}
 

@@ -1,34 +1,62 @@
 import * as FileSystem from "expo-file-system/legacy";
 
-const API_KEY = process.env.EXPO_PUBLIC_GOOGLE_TTS_API_KEY;
-const ENDPOINT = "https://texttospeech.googleapis.com/v1/text:synthesize";
-const MAX_CHARS = 4500;
+const API_KEY =
+  process.env.EXPO_PUBLIC_GEMINI_API_KEY ??
+  process.env.EXPO_PUBLIC_GOOGLE_TTS_API_KEY;
+const MODEL = "gemini-2.5-flash-preview-tts";
+const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
+const MAX_CHARS = 3800;
 
-type VoiceConfig = {
-  languageCode: string;
-  name: string;
-};
+const VOICE_NAME = "Zephyr";
 
-const VOICES: Record<string, VoiceConfig> = {
-  en: { languageCode: "en-US", name: "en-US-Neural2-F" },
-  es: { languageCode: "es-ES", name: "es-ES-Neural2-A" },
-  fr: { languageCode: "fr-FR", name: "fr-FR-Neural2-A" },
-  de: { languageCode: "de-DE", name: "de-DE-Neural2-C" },
-  hi: { languageCode: "hi-IN", name: "hi-IN-Neural2-A" },
-  ja: { languageCode: "ja-JP", name: "ja-JP-Neural2-B" },
-  zh: { languageCode: "cmn-CN", name: "cmn-CN-Wavenet-A" },
-  ar: { languageCode: "ar-XA", name: "ar-XA-Wavenet-A" },
-  pt: { languageCode: "pt-BR", name: "pt-BR-Neural2-A" },
-  ko: { languageCode: "ko-KR", name: "ko-KR-Neural2-A" },
-};
+const NARRATION_PROMPT =
+  "You are a gentle bedtime storyteller narrating to a young child who is " +
+  "drifting off to sleep. Read the following story in a warm, soft, and " +
+  "soothing voice. Speak slowly and tenderly, with a calm, nurturing tone. " +
+  "Use natural pauses between sentences to let the imagery settle in the " +
+  "listener's imagination. Your voice should feel like a cozy blanket — " +
+  "safe, comforting, and peaceful, guiding the listener gently toward sleep.";
 
-function escapeSSML(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 4096;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const end = Math.min(i + chunkSize, bytes.length);
+    let s = "";
+    for (let j = i; j < end; j++) s += String.fromCharCode(bytes[j]);
+    parts.push(s);
+  }
+  return btoa(parts.join(""));
+}
+
+function pcmToWavBase64(pcmBase64: string): string {
+  const pcm = base64ToBytes(pcmBase64);
+  const wav = new Uint8Array(44 + pcm.length);
+  const view = new DataView(wav.buffer);
+
+  wav.set([0x52, 0x49, 0x46, 0x46]); // "RIFF"
+  view.setUint32(4, 36 + pcm.length, true);
+  wav.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
+  wav.set([0x66, 0x6d, 0x74, 0x20], 12); // "fmt "
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, 24000, true); // 24 kHz sample rate
+  view.setUint32(28, 48000, true); // byte rate (24000 * 1 * 2)
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // 16-bit samples
+  wav.set([0x64, 0x61, 0x74, 0x61], 36); // "data"
+  view.setUint32(40, pcm.length, true);
+  wav.set(pcm, 44);
+
+  return bytesToBase64(wav);
 }
 
 function splitText(text: string): string[] {
@@ -56,45 +84,85 @@ function splitText(text: string): string[] {
   return chunks.filter(Boolean);
 }
 
-export async function synthesizeStory(
+function getCacheUri(storyId: number, langCode: string, chunkIndex: number): string {
+  return `${FileSystem.cacheDirectory}tts2_${storyId}_${langCode}_${chunkIndex}.wav`;
+}
+
+async function isCached(uri: string): Promise<boolean> {
+  try {
+    const info = await FileSystem.getInfoAsync(uri);
+    return info.exists;
+  } catch {
+    return false;
+  }
+}
+
+export type OnChunkReady = (
+  chunkIndex: number,
+  uri: string,
+  totalChunks: number,
+) => void;
+
+export async function synthesizeStoryStreaming(
   text: string,
   langCode: string,
-  storyId: number
+  storyId: number,
+  onChunkReady: OnChunkReady,
+  shouldContinue?: () => boolean,
 ): Promise<string[]> {
-  const voice = VOICES[langCode] ?? VOICES.en;
   const chunks = splitText(text);
   const uris: string[] = [];
 
   for (let i = 0; i < chunks.length; i++) {
-    const ssml = `<speak><prosody rate="slow" pitch="-2st" volume="soft">${escapeSSML(chunks[i])}</prosody></speak>`;
+    if (shouldContinue && !shouldContinue()) return uris;
+
+    const cacheUri = getCacheUri(storyId, langCode, i);
+
+    if (await isCached(cacheUri)) {
+      uris.push(cacheUri);
+      onChunkReady(i, cacheUri, chunks.length);
+      continue;
+    }
+
+    const contentText = `${NARRATION_PROMPT}\n\n---\n\n${chunks[i]}`;
 
     const res = await fetch(`${ENDPOINT}?key=${API_KEY}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        input: { ssml },
-        voice: { languageCode: voice.languageCode, name: voice.name },
-        audioConfig: {
-          audioEncoding: "MP3",
-          speakingRate: 0.9,
-          pitch: -1.5,
-          effectsProfileId: ["headphone-class-device"],
+        contents: [{ parts: [{ text: contentText }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: VOICE_NAME },
+            },
+          },
         },
       }),
     });
 
-    const data = await res.json();
+    if (shouldContinue && !shouldContinue()) return uris;
 
-    if (!data.audioContent) {
-      throw new Error(data.error?.message ?? "Failed to synthesize audio");
+    const data = await res.json();
+    const audioData =
+      data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+    if (!audioData) {
+      const errMsg =
+        data.error?.message ??
+        data.candidates?.[0]?.finishReason ??
+        "Failed to synthesize audio";
+      throw new Error(errMsg);
     }
 
-    const uri = `${FileSystem.cacheDirectory}tts_${storyId}_${langCode}_${i}.mp3`;
-    await FileSystem.writeAsStringAsync(uri, data.audioContent, {
+    const wavBase64 = pcmToWavBase64(audioData);
+    await FileSystem.writeAsStringAsync(cacheUri, wavBase64, {
       encoding: "base64",
     });
 
-    uris.push(uri);
+    uris.push(cacheUri);
+    onChunkReady(i, cacheUri, chunks.length);
   }
 
   return uris;
