@@ -5,6 +5,7 @@ const API_KEY =
   process.env.EXPO_PUBLIC_GOOGLE_TTS_API_KEY;
 const MODEL = "gemini-2.5-flash-preview-tts";
 const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
+const FIRST_CHUNK_CHARS = 500;
 const MAX_CHARS = 3800;
 
 const VOICE_NAME = "Zephyr";
@@ -60,22 +61,27 @@ function pcmToWavBase64(pcmBase64: string): string {
 }
 
 function splitText(text: string): string[] {
-  if (text.length <= MAX_CHARS) return [text];
+  if (text.length <= FIRST_CHUNK_CHARS) return [text];
 
   const chunks: string[] = [];
   let rest = text;
+  let isFirst = true;
 
   while (rest.length > 0) {
-    if (rest.length <= MAX_CHARS) {
+    const limit = isFirst ? FIRST_CHUNK_CHARS : MAX_CHARS;
+    isFirst = false;
+
+    if (rest.length <= limit) {
       chunks.push(rest);
       break;
     }
-    let i = rest.lastIndexOf(". ", MAX_CHARS);
-    if (i < 0) i = rest.lastIndexOf("! ", MAX_CHARS);
-    if (i < 0) i = rest.lastIndexOf("? ", MAX_CHARS);
-    if (i < 0) i = rest.lastIndexOf("\n", MAX_CHARS);
-    if (i < 0) i = rest.lastIndexOf(" ", MAX_CHARS);
-    if (i < 0) i = MAX_CHARS;
+
+    let i = rest.lastIndexOf(". ", limit);
+    if (i < 0) i = rest.lastIndexOf("! ", limit);
+    if (i < 0) i = rest.lastIndexOf("? ", limit);
+    if (i < 0) i = rest.lastIndexOf("\n", limit);
+    if (i < 0) i = rest.lastIndexOf(" ", limit);
+    if (i < 0) i = limit;
 
     chunks.push(rest.slice(0, i + 1).trim());
     rest = rest.slice(i + 1).trim();
