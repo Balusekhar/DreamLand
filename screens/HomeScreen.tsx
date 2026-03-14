@@ -19,6 +19,7 @@ export type Story = {
   body: string | null;
   duration: number | null;
   thumbnail: string | null;
+  narration_cache?: Record<string, unknown> | null;
 };
 
 type Props = {
@@ -42,7 +43,7 @@ export default function HomeScreen({ navigation }: Props) {
   const fetchStories = async () => {
     const { data, error } = await supabase
       .from("stories")
-      .select("id, titile, body, duration, thumbnail")
+      .select("id, titile, body, duration, thumbnail, narration_cache")
       .order("created_at", { ascending: false });
 
     if (!error && data) {

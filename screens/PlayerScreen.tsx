@@ -19,7 +19,8 @@ import {
   AudioModule,
 } from "expo-audio";
 import type { Story } from "./HomeScreen";
-import { synthesizeStoryStreaming } from "../utils/tts";
+import { prepareStoryNarration } from "../utils/tts";
+import { translateChunk } from "../utils/translate";
 
 const LANGUAGES = [
   { code: "en", label: "English" },
@@ -52,17 +53,18 @@ export default function PlayerScreen({ navigation, route }: Props) {
   const [selectedLang, setSelectedLang] = useState("en");
   const [showLangPicker, setShowLangPicker] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadingMessage, setLoadingMessage] = useState("Preparing narration...");
   const [error, setError] = useState<string | null>(null);
   const [isRepeat, setIsRepeat] = useState(false);
-  const [isBuffering, setIsBuffering] = useState(false);
   const [overallPosSec, setOverallPosSec] = useState(0);
   const [totalDurSec, setTotalDurSec] = useState(0);
 
   const audioFilesRef = useRef<string[]>([]);
   const chunkDurationsRef = useRef<number[]>([]);
+  const chunkCharsRef = useRef<number[]>([]);
+  const totalStoryCharsRef = useRef(0);
   const currentChunkRef = useRef(0);
   const totalChunksRef = useRef(0);
-  const waitingForChunkRef = useRef<number | null>(null);
   const isRepeatRef = useRef(false);
   const mountedRef = useRef(true);
   const synthesisIdRef = useRef(0);
@@ -95,16 +97,18 @@ export default function PlayerScreen({ navigation, route }: Props) {
     const idx = currentChunkRef.current;
     if (!chunkDurationsRef.current[idx]) {
       chunkDurationsRef.current[idx] = status.duration;
-      const known = chunkDurationsRef.current.reduce(
-        (a, b) => a + (b || 0),
-        0
-      );
-      const totalChunks = totalChunksRef.current || audioFilesRef.current.length;
-      const knownCount = chunkDurationsRef.current.filter(
-        (d) => d > 0
-      ).length;
-      const avg = knownCount > 0 ? known / knownCount : 0;
-      setTotalDurSec(known + avg * (totalChunks - knownCount));
+
+      const knownDur = chunkDurationsRef.current.reduce((a, b) => a + (b || 0), 0);
+      const knownChars = chunkCharsRef.current
+        .filter((_, j) => chunkDurationsRef.current[j] > 0)
+        .reduce((a, b) => a + (b || 0), 0);
+
+      if (knownChars > 0 && totalStoryCharsRef.current > 0) {
+        const secPerChar = knownDur / knownChars;
+        setTotalDurSec(secPerChar * totalStoryCharsRef.current);
+      } else {
+        setTotalDurSec(knownDur);
+      }
     }
 
     if (seekAfterLoadRef.current !== null) {
@@ -113,6 +117,7 @@ export default function PlayerScreen({ navigation, route }: Props) {
     }
 
     if (shouldAutoPlayRef.current) {
+      console.log(`[Player] Auto-playing chunk ${idx}`);
       shouldAutoPlayRef.current = false;
       player.play();
     }
@@ -134,9 +139,6 @@ export default function PlayerScreen({ navigation, route }: Props) {
           currentChunkRef.current = nextIdx;
           shouldAutoPlayRef.current = true;
           player.replace({ uri: audioFilesRef.current[nextIdx] });
-        } else if (nextIdx < totalChunksRef.current) {
-          waitingForChunkRef.current = nextIdx;
-          setIsBuffering(true);
         } else if (isRepeatRef.current) {
           currentChunkRef.current = 0;
           shouldAutoPlayRef.current = true;
@@ -156,17 +158,17 @@ export default function PlayerScreen({ navigation, route }: Props) {
   async function synthesize(langCode: string) {
     const thisId = ++synthesisIdRef.current;
     setIsLoading(true);
-    setIsBuffering(false);
     setError(null);
     setOverallPosSec(0);
     setTotalDurSec(0);
-    waitingForChunkRef.current = null;
     try {
       player.pause();
     } catch {}
 
     audioFilesRef.current = [];
     chunkDurationsRef.current = [];
+    chunkCharsRef.current = [];
+    totalStoryCharsRef.current = 0;
     totalChunksRef.current = 0;
 
     if (!story.body) {
@@ -176,46 +178,51 @@ export default function PlayerScreen({ navigation, route }: Props) {
     }
 
     try {
-      await synthesizeStoryStreaming(
+      setLoadingMessage(
+        langCode !== "en"
+          ? "Translating, generating, and saving narration..."
+          : "Generating and saving narration...",
+      );
+
+      const translator =
+        langCode !== "en"
+          ? (chunk: string) => translateChunk(chunk, "en", langCode)
+          : undefined;
+
+      const prepared = await prepareStoryNarration(
         story.body,
         langCode,
         story.id,
-        (chunkIndex, uri, totalChunks) => {
-          if (synthesisIdRef.current !== thisId || !mountedRef.current) return;
-
-          totalChunksRef.current = totalChunks;
-          audioFilesRef.current.push(uri);
-
-          if (chunkIndex === 0) {
-            chunkDurationsRef.current = new Array(totalChunks).fill(0);
-            currentChunkRef.current = 0;
-            shouldAutoPlayRef.current = true;
-            player.replace({ uri });
-            setIsLoading(false);
-          }
-
-          if (waitingForChunkRef.current === chunkIndex) {
-            waitingForChunkRef.current = null;
-            setIsBuffering(false);
-            currentChunkRef.current = chunkIndex;
-            shouldAutoPlayRef.current = true;
-            didFinishRef.current = false;
-            player.replace({ uri });
-          }
-        },
         () => synthesisIdRef.current === thisId && mountedRef.current,
+        translator,
       );
+
+      if (synthesisIdRef.current !== thisId || !mountedRef.current) return;
+
+      audioFilesRef.current = prepared.uris;
+      chunkCharsRef.current = prepared.chunkChars;
+      totalStoryCharsRef.current = prepared.totalChars;
+      totalChunksRef.current = prepared.totalChunks;
+      chunkDurationsRef.current = new Array(prepared.totalChunks).fill(0);
+
+      if (prepared.uris.length === 0) {
+        throw new Error("No narration audio was produced.");
+      }
+
+      currentChunkRef.current = 0;
+      shouldAutoPlayRef.current = true;
+      player.replace({ uri: prepared.uris[0] });
+      player.play();
+      setIsLoading(false);
     } catch (e: any) {
+      console.error("[synthesize] Error:", e?.message ?? e);
       if (synthesisIdRef.current === thisId && mountedRef.current) {
-        totalChunksRef.current = audioFilesRef.current.length;
-        if (waitingForChunkRef.current !== null) {
-          waitingForChunkRef.current = null;
-          setIsBuffering(false);
-        }
-        if (audioFilesRef.current.length === 0) {
-          setError(e.message ?? "Failed to prepare story audio.");
-          setIsLoading(false);
-        }
+        setError(
+          audioFilesRef.current.length === 0
+            ? (e?.message ?? "Failed to prepare story audio.")
+            : "Some parts failed to load. Playback may be incomplete.",
+        );
+        setIsLoading(false);
       }
     }
   }
@@ -232,7 +239,7 @@ export default function PlayerScreen({ navigation, route }: Props) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   function togglePlay() {
-    if (isLoading || isBuffering) return;
+    if (isLoading) return;
     if (status.playing) {
       player.pause();
     } else {
@@ -313,8 +320,10 @@ export default function PlayerScreen({ navigation, route }: Props) {
           </TouchableOpacity>
         </View>
 
+        {/* Main content */}
+        <View className="flex-1 justify-center px-10">
         {/* Artwork */}
-        <View className="items-center mb-8 px-10">
+        <View className="items-center mb-4">
           {story.thumbnail ? (
             <Image
               source={{ uri: story.thumbnail }}
@@ -340,7 +349,7 @@ export default function PlayerScreen({ navigation, route }: Props) {
         </View>
 
         {/* Title & subtitle */}
-        <View className="px-10 mb-4">
+        <View className="mb-3">
           <Text
             className="text-white text-2xl font-bold text-center mb-1"
             numberOfLines={2}
@@ -353,12 +362,12 @@ export default function PlayerScreen({ navigation, route }: Props) {
         </View>
 
         {/* Language selector */}
-        <View className="px-10">
+        <View>
           <TouchableOpacity
             onPress={() => setShowLangPicker(!showLangPicker)}
             activeOpacity={0.8}
             disabled={isLoading}
-            className="bg-dream-surface self-center px-5 py-2.5 rounded-full flex-row items-center mb-5 border border-dream-subtle"
+            className="bg-dream-surface self-center px-5 py-2.5 rounded-full flex-row items-center mb-3 border border-dream-subtle"
             style={{ opacity: isLoading ? 0.5 : 1 }}
           >
             <MaterialIcons name="translate" size={16} color="#fff" />
@@ -407,16 +416,16 @@ export default function PlayerScreen({ navigation, route }: Props) {
 
         {/* Loading / Error */}
         {isLoading && !error && (
-          <View className="items-center justify-center py-6">
+          <View className="items-center justify-center py-4">
             <ActivityIndicator size="large" color="#3B63FB" />
             <Text className="text-dream-muted text-sm mt-3">
-              Preparing narration...
+              {loadingMessage}
             </Text>
           </View>
         )}
 
         {error && (
-          <View className="px-10 items-center py-6">
+          <View className="items-center py-4">
             <Text className="text-red-400 text-sm text-center">{error}</Text>
             <TouchableOpacity
               onPress={() => synthesize(selectedLang)}
@@ -427,17 +436,10 @@ export default function PlayerScreen({ navigation, route }: Props) {
           </View>
         )}
 
-        {isBuffering && (
-          <View className="items-center justify-center py-3">
-            <ActivityIndicator size="small" color="#3B63FB" />
-            <Text className="text-dream-muted text-xs mt-2">
-              Buffering...
-            </Text>
-          </View>
-        )}
+        </View>
 
         {/* Bottom controls */}
-        <View className="mt-auto px-10 pb-6">
+        <View className="px-10 pb-6">
           {/* Progress bar */}
           <View className="mb-4">
             <View className="h-1.5 bg-dream-subtle rounded-full overflow-hidden">
