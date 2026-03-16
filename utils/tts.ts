@@ -27,9 +27,16 @@ const MAX_429_WAIT_SEC = 60;
 /** When Google TTS is configured, skip Gemini retries on 429 and fall back immediately (avoids 60s wait on exhausted quota). */
 const SKIP_429_RETRY_WHEN_GOOGLE_AVAILABLE = true;
 
-/** Map app lang code to Google TTS languageCode and voice name (Neural2 where available). */
+/** Slower = calmer bedtime narration. Range 0.25–4.0; 1.0 = normal. */
+const GOOGLE_TTS_SPEAKING_RATE = 0.82;
+
+/**
+ * Google Cloud TTS voices (Neural2). Change "name" to switch voice per language.
+ * English options: en-US-Neural2-A/C/F/G (female), en-US-Neural2-D/I/J (male).
+ * List: https://cloud.google.com/text-to-speech/docs/voices
+ */
 const GOOGLE_VOICE_BY_LANG: Record<string, { languageCode: string; name: string }> = {
-  en: { languageCode: "en-US", name: "en-US-Neural2-F" },
+  en: { languageCode: "en-US", name: "en-US-Neural2-I" }, // female; try D/I/J for male
   es: { languageCode: "es-ES", name: "es-ES-Neural2-A" },
   fr: { languageCode: "fr-FR", name: "fr-FR-Neural2-A" },
   de: { languageCode: "de-DE", name: "de-DE-Neural2-F" },
@@ -202,7 +209,7 @@ async function synthesizeChunkWithGoogleTTS(text: string, langCode: string): Pro
       voice: { languageCode: voice.languageCode, name: voice.name },
       audioConfig: {
         audioEncoding: "MP3",
-        speakingRate: 0.9,
+        speakingRate: GOOGLE_TTS_SPEAKING_RATE,
       },
     }),
   });
