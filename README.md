@@ -4,6 +4,12 @@ Bedtime story app: browse stories, listen to narrated audio in multiple language
 
 ---
 
+## Demo
+
+[Watch the demo on YouTube](https://youtu.be/OtWdqPtzY64?si=Ua1nPx5lCIb7mUaV)
+
+---
+
 ## 1. About the app
 
 - **Stories** are loaded from a Supabase-backed list (title, body, duration, thumbnail).
